@@ -1,0 +1,180 @@
+name: iOS Xcode Build & Test CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ios:
+    name: Build & Test iOS App (Kotlin Multiplatform + Compose Multiplatform)
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle 8.11.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+
+      - name: Verify Xcode, Swift & Gradle toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          gradle --version
+
+      - name: Compile Kotlin Multiplatform + Compose Multiplatform iOS Frameworks (iosArm64 & iosSimulatorArm64)
+        working-directory: kmpIos
+        run: |
+          gradle :composeApp:linkReleaseFrameworkIosArm64 :composeApp:linkReleaseFrameworkIosSimulatorArm64 --no-daemon
+
+      - name: Install XcodeGen, configure iOS AdMob IDs & generate MindRush.xcodeproj
+        working-directory: iosApp
+        env:
+          ADMOB_IOS_APP_ID: ${{ secrets.ADMOB_IOS_APP_ID }}
+          ADMOB_IOS_INTERSTITIAL_UNIT_ID: ${{ secrets.ADMOB_IOS_INTERSTITIAL_UNIT_ID }}
+          ADMOB_IOS_REWARDED_UNIT_ID: ${{ secrets.ADMOB_IOS_REWARDED_UNIT_ID }}
+        run: |
+          if ! command -v xcodegen &> /dev/null; then
+            brew install xcodegen
+          fi
+          if [ -n "$ADMOB_IOS_APP_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :GADApplicationIdentifier $ADMOB_IOS_APP_ID" MindRush/Info.plist
+          fi
+          if [ -n "$ADMOB_IOS_INTERSTITIAL_UNIT_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :MindRushInterstitialAdUnitID $ADMOB_IOS_INTERSTITIAL_UNIT_ID" MindRush/Info.plist
+          fi
+          if [ -n "$ADMOB_IOS_REWARDED_UNIT_ID" ]; then
+            /usr/libexec/PlistBuddy -c "Set :MindRushRewardedAdUnitID $ADMOB_IOS_REWARDED_UNIT_ID" MindRush/Info.plist
+          fi
+          mkdir -p Frameworks
+          cp -R ../kmpIos/composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework Frameworks/ComposeApp.framework
+          xcodegen generate
+          xcodebuild -resolvePackageDependencies -project MindRush.xcodeproj -scheme MindRush
+
+      - name: Build KMP Compose Multiplatform iOS App for Physical iPhone (iphoneos arm64)
+        working-directory: iosApp
+        run: |
+          rm -rf Frameworks/ComposeApp.framework
+          cp -R ../kmpIos/composeApp/build/bin/iosArm64/releaseFramework/ComposeApp.framework Frameworks/ComposeApp.framework
+          xcodebuild build \
+            -project MindRush.xcodeproj \
+            -scheme MindRush \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build-device \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES
+
+      - name: Build KMP Compose Multiplatform iOS App for iOS Simulator (iphonesimulator arm64)
+        working-directory: iosApp
+        run: |
+          rm -rf Frameworks/ComposeApp.framework
+          cp -R ../kmpIos/composeApp/build/bin/iosSimulatorArm64/releaseFramework/ComposeApp.framework Frameworks/ComposeApp.framework
+          xcodebuild build \
+            -project MindRush.xcodeproj \
+            -scheme MindRush \
+            -sdk iphonesimulator \
+            -configuration Release \
+            -derivedDataPath build-sim \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Sign & Package Physical iPhone .ipa & Simulator .app.zip
+        working-directory: iosApp
+        env:
+          IOS_CERTIFICATE_BASE64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          IOS_PROVISION_PROFILE_BASE64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          mkdir -p artifacts/Payload
+          DEVICE_APP_PATH=$(find build-device/Build/Products -name "MindRush.app" | head -n 1)
+          SIM_APP_PATH=$(find build-sim/Build/Products -name "MindRush.app" | head -n 1)
+          echo "Device app: $DEVICE_APP_PATH"
+          echo "Simulator app: $SIM_APP_PATH"
+          cp -R "$DEVICE_APP_PATH" artifacts/Payload/MindRush.app
+          cp -R "$SIM_APP_PATH" artifacts/MindRush-Simulator.app
+
+          if [ -n "$IOS_CERTIFICATE_BASE64" ] && [ -n "$IOS_PROVISION_PROFILE_BASE64" ]; then
+            echo "Signing MindRush.app with Apple Developer Certificate & Provisioning Profile..."
+            KEYCHAIN_PATH="$RUNNER_TEMP/mindrush-signing.keychain-db"
+            KEYCHAIN_PASS="mindrush_temp_keychain_pass"
+            echo "$IOS_CERTIFICATE_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+            echo "$IOS_PROVISION_PROFILE_BASE64" | base64 --decode > "$RUNNER_TEMP/profile.mobileprovision"
+
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$RUNNER_TEMP/certificate.p12" -P "$IOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+
+            cp "$RUNNER_TEMP/profile.mobileprovision" "artifacts/Payload/MindRush.app/embedded.mobileprovision"
+            security cms -D -i "$RUNNER_TEMP/profile.mobileprovision" > "$RUNNER_TEMP/profile.plist"
+            /usr/libexec/PlistBuddy -x -c 'Print :Entitlements' "$RUNNER_TEMP/profile.plist" > "$RUNNER_TEMP/entitlements.plist"
+
+            SIGN_IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | head -n 1 | awk -F '"' '{print $2}')
+            if [ -d "artifacts/Payload/MindRush.app/Frameworks" ]; then
+              find "artifacts/Payload/MindRush.app/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign "$SIGN_IDENTITY" --timestamp=none {} \;
+            fi
+            codesign --force --sign "$SIGN_IDENTITY" --entitlements "$RUNNER_TEMP/entitlements.plist" --timestamp=none "artifacts/Payload/MindRush.app"
+          else
+            echo "Signing MindRush.app with Ad-Hoc Cryptographic Signature & Entitlements..."
+            if ! command -v ldid &> /dev/null; then
+              brew install ldid || true
+            fi
+            if command -v ldid &> /dev/null; then
+              ldid -SMindRush/Entitlements.plist "artifacts/Payload/MindRush.app/MindRush" || true
+            fi
+            if [ -d "artifacts/Payload/MindRush.app/Frameworks" ]; then
+              find "artifacts/Payload/MindRush.app/Frameworks" \( -name "*.framework" -o -name "*.dylib" \) -exec codesign --force --sign - --timestamp=none {} \;
+            fi
+            codesign --force --deep --sign - --entitlements MindRush/Entitlements.plist --timestamp=none "artifacts/Payload/MindRush.app"
+          fi
+
+          codesign --verify --deep --strict --verbose=2 "artifacts/Payload/MindRush.app"
+          codesign --force --deep --sign - --timestamp=none "artifacts/MindRush-Simulator.app"
+
+          cd artifacts
+          zip -r MindRush-iPhone.ipa Payload
+          zip -r MindRush-Simulator.app.zip MindRush-Simulator.app
+          rm -rf Payload MindRush-Simulator.app
+          ls -lh
+
+      - name: Upload iOS Build Artifacts (.ipa for iPhone & .app.zip for Simulator)
+        uses: actions/upload-artifact@v4
+        with:
+          name: mindrush-ios-kmp-xcode-build
+          path: iosApp/artifacts/
+
+      - name: Publish iOS Release Assets
+        if: startsWith(github.ref, 'refs/tags/v') || github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.4.0' }}
+          name: "MindRush ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || 'v2.4.0' }} (Android & iOS Release)"
+          files: |
+            iosApp/artifacts/MindRush-iPhone.ipa
+            iosApp/artifacts/MindRush-Simulator.app.zip
+          generate_release_notes: true

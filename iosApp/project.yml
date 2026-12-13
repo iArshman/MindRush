@@ -1,0 +1,59 @@
+name: MindRush
+options:
+  bundleIdPrefix: com.mindrush
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+
+packages:
+  GoogleMobileAds:
+    url: https://github.com/googleads/swift-package-manager-google-mobile-ads.git
+    exactVersion: 11.13.0
+
+targets:
+  MindRush:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: MindRush
+        excludes:
+          - "*.example"
+          - "Entitlements.plist"
+      - path: ../app/src/main/res/font
+        buildPhase: resources
+    dependencies:
+      - framework: Frameworks/ComposeApp.framework
+        embed: false
+      - package: GoogleMobileAds
+        product: GoogleMobileAds
+      - sdk: UIKit.framework
+      - sdk: Foundation.framework
+      - sdk: QuartzCore.framework
+      - sdk: CoreGraphics.framework
+      - sdk: CoreText.framework
+      - sdk: Metal.framework
+      - sdk: AVFoundation.framework
+      - sdk: AudioToolbox.framework
+      - sdk: Security.framework
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mindrush
+        PRODUCT_NAME: MindRush
+        INFOPLIST_FILE: MindRush/Info.plist
+        CODE_SIGN_ENTITLEMENTS: MindRush/Entitlements.plist
+        MARKETING_VERSION: "2.3"
+        CURRENT_PROJECT_VERSION: "5"
+        SWIFT_VERSION: "5.9"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        FRAMEWORK_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(PROJECT_DIR)/Frameworks"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-ObjC"
+          - "-lc++"
+          - "-framework"
+          - "ComposeApp"
